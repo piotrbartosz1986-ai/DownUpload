@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Prosta PWA: zapis/odczyt pliku</title>
+
+  <link rel="manifest" href="manifest.webmanifest" />
+  <meta name="theme-color" content="#111111" />
+
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 24px; max-width: 900px; }
+    h1 { margin: 0 0 8px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+    button, input { padding: 10px 12px; font-size: 14px; }
+    textarea { width: 100%; height: 220px; font-size: 14px; padding: 10px; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; margin-top: 16px; }
+    .muted { color: #666; font-size: 13px; }
+    #log { white-space: pre-wrap; background: #f7f7f7; padding: 12px; border-radius: 12px; border: 1px solid #eee; }
+    code { background: #f2f2f2; padding: 2px 6px; border-radius: 6px; }
+  </style>
+</head>
+
+<body>
+  <h1>Prosta PWA – zapis i odczyt pliku tekstowego</h1>
+  <div class="muted">
+    Najlepsze wsparcie: <b>Chrome/Edge</b>. iOS Safari może nie obsługiwać zapisu do folderu.
+  </div>
+
+  <div class="card">
+    <h2>1) Wybierz “konkretną lokalizację” (folder)</h2>
+    <div class="row">
+      <button id="pickFolderBtn">Wybierz folder</button>
+      <button id="forgetFolderBtn">Zapomnij folder</button>
+    </div>
+    <div class="muted">
+      Po wybraniu folderu aplikacja będzie próbowała zapisywać/odczytywać plik w tym samym miejscu.
+      Przeglądarka może czasem poprosić ponownie o uprawnienie.
+    </div>
+    <div style="margin-top:10px"><b>Aktualny folder:</b> <span id="folderLabel">brak</span></div>
+  </div>
+
+  <div class="card">
+    <h2>2) Zapisz / Odczytaj plik w wybranym folderze</h2>
+
+    <div class="row">
+      <label>
+        Nazwa pliku:
+        <input id="fileName" value="pwa-notatka.txt" />
+      </label>
+    </div>
+
+    <textarea id="textArea" placeholder="Wpisz tekst...">Cześć! To jest test zapisu do pliku z PWA 🙂</textarea>
+
+    <div class="row">
+      <button id="saveBtn">Zapisz do folderu</button>
+      <button id="readBtn">Odczytaj z folderu</button>
+    </div>
+
+    <div class="muted">
+      Jeśli folder nie został ustawiony — aplikacja poprosi o wybór folderu.
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3) Tryb awaryjny (gdy brak wsparcia zapisu do folderu)</h2>
+    <div class="muted">
+      Jeśli Twoja przeglądarka nie wspiera zapisu do folderu, możesz użyć klasycznego:
+      <ul>
+        <li><b>Pobierz plik</b> (zapis przez download)</li>
+        <li><b>Wczytaj plik</b> (ręczny wybór pliku)</li>
+      </ul>
+    </div>
+
+    <div class="row">
+      <button id="downloadBtn">Pobierz plik .txt</button>
+      <input id="uploadInput" type="file" accept=".txt,text/plain" />
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Log</h2>
+    <div id="log">—</div>
+  </div>
+
+<script>
+  // --- PWA (service worker) ---
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', async () => {
+      try {
+        await navigator.serviceWorker.register('./sw.js');
+        log('Service Worker: zarejestrowany ✅');
+      } catch (e) {
+        log('Service Worker: błąd rejestracji ❌ ' + e);
+      }
+    });
+  }
+
+  // --- Minimalny "key-value" IndexedDB do przechowania uchwytu folderu ---
+  const DB_NAME = 'pwa-fs-db';
+  const STORE = 'kv';
+
+  function openDB() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function idbSet(key, value) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function idbGet(key) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readonly');
+      const req = tx.objectStore(STORE).get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function idbDel(key) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  // --- File System Access API helpers ---
+  const HAS_FS_ACCESS = ('showDirectoryPicker' in window);
+
+  let dirHandle = null;
+
+  function log(msg) {
+    const el = document.getElementById('log');
+    el.textContent = (el.textContent === '—' ? '' : el.textContent + '\n') + msg;
+  }
+
+  function setFolderLabel(text) {
+    document.getElementById('folderLabel').textContent = text;
+  }
+
+  async function ensureDirHandle() {
+    if (!HAS_FS_ACCESS) {
+      log('Brak File System Access API w tej przeglądarce. Użyj trybu awaryjnego (download/upload).');
+      return null;
+    }
+
+    // 1) spróbuj wczytać z bazy
+    if (!dirHandle) {
+      dirHandle = await idbGet('dirHandle');
+    }
+
+    // 2) jeśli nadal brak - poproś o wybór
+    if (!dirHandle) {
+      return await pickFolder();
+    }
+
+    // 3) sprawdź uprawnienia
+    const ok = await requestPermission(dirHandle);
+    if (!ok) {
+      log('Brak uprawnień do folderu. Wybierz folder ponownie.');
+      dirHandle = null;
+      await idbDel('dirHandle');
+      setFolderLabel('brak');
+      return await pickFolder();
+    }
+
+    return dirHandle;
+  }
+
+  async function requestPermission(handle) {
+    // W części przeglądarek: queryPermission/requestPermission
+    if (!handle.queryPermission || !handle.requestPermission) return true;
+
+    const q = await handle.queryPermission({ mode: 'readwrite' });
+    if (q === 'granted') return true;
+    const r = await handle.requestPermission({ mode: 'readwrite' });
+    return r === 'granted';
+  }
+
+  async function pickFolder() {
+    try {
+      const h = await window.showDirectoryPicker();
+      const ok = await requestPermission(h);
+      if (!ok) {
+        log('Nie przyznano uprawnień do folderu.');
+        return null;
+      }
+      dirHandle = h;
+      await idbSet('dirHandle', h);
+      setFolderLabel('wybrany ✅ (nazwa może być ukryta przez przeglądarkę)');
+      log('Folder ustawiony ✅');
+      return h;
+    } catch (e) {
+      log('Wybór folderu anulowany lub błąd: ' + e);
+      return null;
+    }
+  }
+
+  async function saveToFolder() {
+    const h = await ensureDirHandle();
+    if (!h) return;
+
+    const name = document.getElementById('fileName').value.trim() || 'pwa-notatka.txt';
+    const content = document.getElementById('textArea').value;
+
+    try {
+      const fileHandle = await h.getFileHandle(name, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(content);
+      await writable.close();
+      log(`Zapisano ✅: ${name}`);
+    } catch (e) {
+      log('Błąd zapisu ❌: ' + e);
+    }
+  }
+
+  async function readFromFolder() {
+    const h = await ensureDirHandle();
+    if (!h) return;
+
+    const name = document.getElementById('fileName').value.trim() || 'pwa-notatka.txt';
+
+    try {
+      const fileHandle = await h.getFileHandle(name, { create: false });
+      const file = await fileHandle.getFile();
+      const text = await file.text();
+      document.getElementById('textArea').value = text;
+      log(`Odczytano ✅: ${name} (${file.size} B)`);
+    } catch (e) {
+      log('Błąd odczytu ❌ (czy plik istnieje?): ' + e);
+    }
+  }
+
+  // --- Tryb awaryjny: download / upload ---
+  function downloadTxt() {
+    const name = document.getElementById('fileName').value.trim() || 'pwa-notatka.txt';
+    const content = document.getElementById('textArea').value;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+
+    URL.revokeObjectURL(url);
+    log(`Pobrano (download) ✅: ${name}`);
+  }
+
+  async function uploadTxt(file) {
+    if (!file) return;
+    const text = await file.text();
+    document.getElementById('textArea').value = text;
+    log(`Wczytano (upload) ✅: ${file.name} (${file.size} B)`);
+  }
+
+  // --- UI events ---
+  document.getElementById('pickFolderBtn').addEventListener('click', pickFolder);
+  document.getElementById('forgetFolderBtn').addEventListener('click', async () => {
+    dirHandle = null;
+    await idbDel('dirHandle');
+    setFolderLabel('brak');
+    log('Zapomniano folder ✅');
+  });
+
+  document.getElementById('saveBtn').addEventListener('click', saveToFolder);
+  document.getElementById('readBtn').addEventListener('click', readFromFolder);
+
+  document.getElementById('downloadBtn').addEventListener('click', downloadTxt);
+  document.getElementById('uploadInput').addEventListener('change', (e) => uploadTxt(e.target.files[0]));
+
+  // --- init label ---
+  (async () => {
+    if (!HAS_FS_ACCESS) {
+      setFolderLabel('brak (ta przeglądarka nie wspiera dostępu do folderu)');
+      log('Info: brak File System Access API. Użyj download/upload.');
+    } else {
+      const saved = await idbGet('dirHandle');
+      if (saved) {
+        dirHandle = saved;
+        setFolderLabel('ustawiony wcześniej ✅ (może wymagać ponownego zezwolenia)');
+        log('Znaleziono zapisany folder-handle ✅');
+      } else {
+        setFolderLabel('brak');
+      }
+    }
+  })();
+</script>
+</body>
+</html>
